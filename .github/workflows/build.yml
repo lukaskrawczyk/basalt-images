@@ -1,0 +1,83 @@
+name: basalt-images
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: basalt-images
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Neueste Upstream-Version ermitteln
+        id: v
+        run: |
+          set -eu
+          LATEST=$(git ls-remote --tags --refs https://github.com/jesdga95/basalt.git \
+            | sed 's|.*refs/tags/||' \
+            | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+$' \
+            | sed 's/^v//' | sort -V | tail -n1)
+          [ -n "$LATEST" ] || { echo "Keine Version gefunden"; exit 1; }
+          echo "version=$LATEST" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/basalt" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Gibt es beide Images schon?
+        id: ex
+        run: |
+          V="${{ steps.v.outputs.version }}"; IMG="${{ steps.v.outputs.image }}"
+          if docker manifest inspect "$IMG:$V" >/dev/null 2>&1 \
+             && docker manifest inspect "$IMG:$V-ffmpeg" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Version $V ist schon veröffentlicht"
+          fi
+
+      - name: Platz schaffen
+        if: steps.ex.outputs.exists != 'true'
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+
+      - name: Upstream in dieser Version holen
+        if: steps.ex.outputs.exists != 'true'
+        run: |
+          V="${{ steps.v.outputs.version }}"
+          git clone --depth 1 --branch "v$V" https://github.com/jesdga95/basalt.git upstream \
+            || git clone --depth 1 --branch "$V" https://github.com/jesdga95/basalt.git upstream
+
+      - name: Bauen und pushen
+        if: steps.ex.outputs.exists != 'true'
+        run: |
+          set -eu
+          V="${{ steps.v.outputs.version }}"; IMG="${{ steps.v.outputs.image }}"
+          SRC="https://github.com/${GITHUB_REPOSITORY}"
+
+          # 1) offizielles Image, unverändert
+          docker build -f upstream/Dockerfile \
+            --label "org.opencontainers.image.source=$SRC" \
+            --label "org.opencontainers.image.version=$V" \
+            -t "$IMG:$V" -t "$IMG:latest" upstream
+
+          # 2) dasselbe plus ffmpeg
+          docker build -f Dockerfile.ffmpeg --build-arg BASE="$IMG:$V" \
+            --label "org.opencontainers.image.source=$SRC" \
+            --label "org.opencontainers.image.version=$V" \
+            -t "$IMG:$V-ffmpeg" -t "$IMG:latest-ffmpeg" .
+
+          docker push "$IMG:$V"
+          docker push "$IMG:latest"
+          docker push "$IMG:$V-ffmpeg"
+          docker push "$IMG:latest-ffmpeg"
